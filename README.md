@@ -291,7 +291,7 @@ Raw market data is omitted due to Databento / CME Group redistribution restricti
    ```bash
    zstd -d path/to/glbx-mdp3-*.ohlcv-1m.csv.zst
    ```
-3. **Set `CSV_PATH`** at the top of `NQAsiaVolumeAnalysis.ts` to your `.csv` path.
+3. **Set `CSV_PATH`** at the top of `NQOvernightVolumeAnalysis.ts` to your `.csv` path.
 4. **Install & run**:
    ```bash
    npm install
