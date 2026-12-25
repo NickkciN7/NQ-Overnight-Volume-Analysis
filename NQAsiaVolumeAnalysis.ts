@@ -1,25 +1,34 @@
 import fs from "node:fs";
 import readline from "node:readline";
 import { runPostParseChecks, runSelfChecks } from "./checks.js";
+import { printOvernightAnalysis } from "./overnight.js";
 import type {
   DailyAsiaBuckets,
+  DailyOvernightBuckets,
   FiveMinBuckets,
   ParsedAsiaDataset,
-  RawEveningAccumulator,
-  RawSymbolBuckets,
+  RawGlobexSessionAccumulator,
+  RawGlobexSymbolBuckets,
   ThirtyMinBuckets,
   VolumeCalculators,
+  ZeroOvernightDay,
 } from "./types.js";
 import {
+  createZeroBuckets,
   createZeroFiveMinBuckets,
   FIVE_MIN_BUCKET_COUNT,
   fmtInt,
   fmtPct,
   formatIntervalLabel,
   getContractExpiryKey,
+  getLondonOffsetHours,
   getNextUtcDate,
+  GLOBEX_THIRTY_MIN_COUNT,
   isSeasonComplete,
-  mapUtcToNyBucket,
+  mapUtcToGlobexSession,
+  OVERNIGHT_FIVE_MIN_COUNT,
+  OVERNIGHT_THIRTY_MIN_COUNT,
+  sumBucketRange,
   sumBuckets,
 } from "./utils.js";
 
@@ -27,7 +36,8 @@ import {
 // During summer etc it is 8 pm new york time that lines up with 9 am tokyo time. But in fall USA goes back 1 hour,
 // So now 7 pm new york time syncs with 9 am tokyo time. Some believe it should still be 8 pm because of "ICT killzones"
 // This script aims to determine what time frame actually has more volume traded on mnq.
-// We shall compare 7-8 vs 8-9. And compare 7-8:30 vs 8-9:30 (as for example many trade 1.5 hours in new york).
+// We shall compare 7-8 vs 8-9. And compare 7-8:30 vs 8-9:30 (as for example many trade 1.5 hours in new york),
+// plus examine the full overnight session (6:00 PM - 9:30 AM ET) across Asia, Post-Asia, London, and Pre-NY.
 
 const CSV_PATH =
   "/Users/nickd/Documents/Trading/databento/GLBX-20261124-4LBPW74B7H/glbx-mdp3-20161122-20261122.ohlcv-1m.csv";
@@ -53,6 +63,7 @@ async function main(): Promise<void> {
   printFiveMinIntervals(dataset);
   printTenMinIntervals(dataset);
   printFifteenMinIntervals(dataset);
+  printOvernightAnalysis(dataset);
 }
 
 // ============================================================================
@@ -61,17 +72,20 @@ async function main(): Promise<void> {
 
 /**
  * Streams the Databento OHLCV CSV file in a single pass and aggregates outright
- * MNQ volume into both 30-minute (5) and 5-minute (30) buckets per NY evening.
+ * MNQ volume across the full 23-hour Globex session (6:00 PM - 5:00 PM ET) so both
+ * the Asia window (7:00-9:30 PM ET) and full overnight (6:00 PM - 9:30 AM ET) are
+ * built without re-reading the file.
  */
 async function parseCsv(filePath: string): Promise<ParsedAsiaDataset> {
   const stream = fs.createReadStream(filePath, { encoding: "utf8" });
   const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
 
-  const rawByDate = new Map<string, RawEveningAccumulator>();
+  const rawBySession = new Map<string, RawGlobexSessionAccumulator>();
   let isHeader = true;
   let totalRows = 0;
   let windowOutrightRows = 0;
   let spreadRowsSkipped = 0;
+  let haltRowsSkipped = 0;
   let minUtcMinute = "";
   let maxUtcMinute = "";
 
@@ -89,54 +103,74 @@ async function parseCsv(filePath: string): Promise<ParsedAsiaDataset> {
     if (!maxUtcMinute || utcMinuteKey > maxUtcMinute)
       maxUtcMinute = utcMinuteKey;
 
-    const match = mapUtcToNyBucket(line);
-    if (!match) continue;
-
     const parts = line.split(",");
     const symbol = parts[9].trim();
+    const match = mapUtcToGlobexSession(line);
+    const inAsiaWindow =
+      !match.halt && match.thirtyMinIndex >= 2 && match.thirtyMinIndex <= 6;
+
     if (symbol.includes("-")) {
-      spreadRowsSkipped++;
+      if (inAsiaWindow) spreadRowsSkipped++;
       continue;
     }
 
     const volume = Number(parts[8]);
     if (!Number.isFinite(volume) || volume <= 0) continue;
 
-    windowOutrightRows++;
+    if (match.halt) {
+      haltRowsSkipped++;
+      continue;
+    }
 
-    let dayAcc = rawByDate.get(match.nyDate);
+    if (inAsiaWindow) windowOutrightRows++;
+
+    let dayAcc = rawBySession.get(match.sessionDate);
     if (!dayAcc) {
       dayAcc = {
         regime: match.regime,
         season: match.season,
-        bySymbol: new Map<string, RawSymbolBuckets>(),
+        bySymbol: new Map<string, RawGlobexSymbolBuckets>(),
       };
-      rawByDate.set(match.nyDate, dayAcc);
+      rawBySession.set(match.sessionDate, dayAcc);
     }
 
     let symBuckets = dayAcc.bySymbol.get(symbol);
     if (!symBuckets) {
       symBuckets = {
-        thirtyMin: [0, 0, 0, 0, 0],
-        fiveMin: createZeroFiveMinBuckets(),
+        thirtyMin: createZeroBuckets(GLOBEX_THIRTY_MIN_COUNT),
+        fiveMin: createZeroBuckets(OVERNIGHT_FIVE_MIN_COUNT),
       };
       dayAcc.bySymbol.set(symbol, symBuckets);
     }
-    symBuckets.thirtyMin[match.bucketIndex] += volume;
-    symBuckets.fiveMin[match.fiveMinIndex] += volume;
+    symBuckets.thirtyMin[match.thirtyMinIndex] += volume;
+    if (match.fiveMinIndex < OVERNIGHT_FIVE_MIN_COUNT) {
+      symBuckets.fiveMin[match.fiveMinIndex] += volume;
+    }
   }
 
-  const sortedDates = Array.from(rawByDate.keys()).sort();
+  const sortedDates = Array.from(rawBySession.keys()).sort();
+
+  // --- Build Asia (7:00-9:30 PM ET) dataset (exact parity with original window rules) ---
   const frontMonthDays: DailyAsiaBuckets[] = [];
   const allOutrightDays: DailyAsiaBuckets[] = [];
   const truncatedEdgeDays: string[] = [];
   const zeroBucketDays: DailyAsiaBuckets[] = [];
 
-  let lastFrontExpiryKey = -1;
+  let lastAsiaFrontExpiryKey = -1;
 
   for (const nyDate of sortedDates) {
-    const dayAcc = rawByDate.get(nyDate)!;
+    const dayAcc = rawBySession.get(nyDate)!;
     const nextDate = getNextUtcDate(nyDate);
+
+    // Check if any outright volume exists inside [19:00, 21:30) ET (indices 2..6)
+    let hasAsiaActivity = false;
+    for (const symBuckets of dayAcc.bySymbol.values()) {
+      if (sumBucketRange(symBuckets.thirtyMin, 2, 7) > 0) {
+        hasAsiaActivity = true;
+        break;
+      }
+    }
+    if (!hasAsiaActivity) continue;
 
     // Guard against truncated file-edge evenings
     const windowStartUtc =
@@ -153,41 +187,42 @@ async function parseCsv(filePath: string): Promise<ParsedAsiaDataset> {
     const allFiveMinBuckets: FiveMinBuckets = createZeroFiveMinBuckets();
 
     let bestSymbol = "";
-    let bestBuckets: RawSymbolBuckets | null = null;
+    let bestBuckets: RawGlobexSymbolBuckets | null = null;
     let bestTotal = -1;
     let bestExpiryKey = -1;
 
-    // First sum all outright contracts and find best monotonic front-month candidate
     for (const [symbol, symBuckets] of dayAcc.bySymbol) {
+      const symAsiaTotal = sumBucketRange(symBuckets.thirtyMin, 2, 7);
+      if (symAsiaTotal <= 0) continue;
+
       for (let i = 0; i < 5; i++) {
-        allBuckets[i] += symBuckets.thirtyMin[i];
+        allBuckets[i] += symBuckets.thirtyMin[i + 2];
       }
       for (let i = 0; i < FIVE_MIN_BUCKET_COUNT; i++) {
-        allFiveMinBuckets[i] += symBuckets.fiveMin[i];
+        allFiveMinBuckets[i] += symBuckets.fiveMin[i + 12];
       }
 
       const expiryKey = getContractExpiryKey(symbol, nyYear);
-      if (expiryKey < lastFrontExpiryKey) continue;
+      if (expiryKey < lastAsiaFrontExpiryKey) continue;
 
-      const total = sumBuckets(symBuckets.thirtyMin);
       if (
-        total > bestTotal ||
-        (total === bestTotal && expiryKey > bestExpiryKey)
+        symAsiaTotal > bestTotal ||
+        (symAsiaTotal === bestTotal && expiryKey > bestExpiryKey)
       ) {
-        bestTotal = total;
+        bestTotal = symAsiaTotal;
         bestSymbol = symbol;
         bestBuckets = symBuckets;
         bestExpiryKey = expiryKey;
       }
     }
 
-    // Defensive fallback if no candidate met monotonic threshold
     if (!bestBuckets) {
       for (const [symbol, symBuckets] of dayAcc.bySymbol) {
-        const total = sumBuckets(symBuckets.thirtyMin);
+        const symAsiaTotal = sumBucketRange(symBuckets.thirtyMin, 2, 7);
+        if (symAsiaTotal <= 0) continue;
         const expiryKey = getContractExpiryKey(symbol, nyYear);
-        if (total > bestTotal) {
-          bestTotal = total;
+        if (symAsiaTotal > bestTotal) {
+          bestTotal = symAsiaTotal;
           bestSymbol = symbol;
           bestBuckets = symBuckets;
           bestExpiryKey = expiryKey;
@@ -196,7 +231,7 @@ async function parseCsv(filePath: string): Promise<ParsedAsiaDataset> {
     }
 
     if (!bestBuckets || bestTotal <= 0) continue;
-    lastFrontExpiryKey = Math.max(lastFrontExpiryKey, bestExpiryKey);
+    lastAsiaFrontExpiryKey = Math.max(lastAsiaFrontExpiryKey, bestExpiryKey);
 
     const frontRecord: DailyAsiaBuckets = {
       nyDate,
@@ -204,13 +239,13 @@ async function parseCsv(filePath: string): Promise<ParsedAsiaDataset> {
       season: dayAcc.season,
       symbol: bestSymbol,
       buckets: [
-        bestBuckets.thirtyMin[0],
-        bestBuckets.thirtyMin[1],
         bestBuckets.thirtyMin[2],
         bestBuckets.thirtyMin[3],
         bestBuckets.thirtyMin[4],
+        bestBuckets.thirtyMin[5],
+        bestBuckets.thirtyMin[6],
       ],
-      fiveMinBuckets: [...bestBuckets.fiveMin],
+      fiveMinBuckets: bestBuckets.fiveMin.slice(12, 12 + FIVE_MIN_BUCKET_COUNT),
     };
 
     // Guard against partial-outage evenings strictly on the 30-min buckets (not 5-min)
@@ -230,9 +265,134 @@ async function parseCsv(filePath: string): Promise<ParsedAsiaDataset> {
     });
   }
 
+  // --- Build Full Overnight (6:00 PM - 9:30 AM ET + 23h context) dataset ---
+  const overnightFrontDays: DailyOvernightBuckets[] = [];
+  const overnightAllOutrightDays: DailyOvernightBuckets[] = [];
+  const overnightTruncatedDays: string[] = [];
+  const overnightZeroDays: ZeroOvernightDay[] = [];
+
+  let lastOvernightFrontExpiryKey = -1;
+
+  for (const sessionDate of sortedDates) {
+    const dayAcc = rawBySession.get(sessionDate)!;
+    const nextDate = getNextUtcDate(sessionDate);
+    const dayOfWeek = new Date(`${sessionDate}T12:00:00Z`).getUTCDay();
+
+    // Guard against truncated file-edge overnight sessions [18:00 ET, 09:30 ET)
+    const ovnStartUtc =
+      dayAcc.regime === "EST" ? `${sessionDate}T23:00` : `${sessionDate}T22:00`;
+    const ovnEndUtc =
+      dayAcc.regime === "EST" ? `${nextDate}T14:29` : `${nextDate}T13:29`;
+    if (minUtcMinute > ovnStartUtc || maxUtcMinute < ovnEndUtc) {
+      overnightTruncatedDays.push(sessionDate);
+      continue;
+    }
+
+    const nyYear = Number(sessionDate.slice(0, 4));
+    const all30 = createZeroBuckets(GLOBEX_THIRTY_MIN_COUNT);
+    const all5 = createZeroBuckets(OVERNIGHT_FIVE_MIN_COUNT);
+
+    let bestSymbol = "";
+    let bestBuckets: RawGlobexSymbolBuckets | null = null;
+    let bestOvnTotal = -1;
+    let bestExpiryKey = -1;
+
+    for (const [symbol, symBuckets] of dayAcc.bySymbol) {
+      for (let i = 0; i < GLOBEX_THIRTY_MIN_COUNT; i++) {
+        all30[i] += symBuckets.thirtyMin[i];
+      }
+      for (let i = 0; i < OVERNIGHT_FIVE_MIN_COUNT; i++) {
+        all5[i] += symBuckets.fiveMin[i];
+      }
+
+      const expiryKey = getContractExpiryKey(symbol, nyYear);
+      if (expiryKey < lastOvernightFrontExpiryKey) continue;
+
+      const ovnTotal = sumBucketRange(
+        symBuckets.thirtyMin,
+        0,
+        OVERNIGHT_THIRTY_MIN_COUNT,
+      );
+      if (
+        ovnTotal > bestOvnTotal ||
+        (ovnTotal === bestOvnTotal && expiryKey > bestExpiryKey)
+      ) {
+        bestOvnTotal = ovnTotal;
+        bestSymbol = symbol;
+        bestBuckets = symBuckets;
+        bestExpiryKey = expiryKey;
+      }
+    }
+
+    if (!bestBuckets) {
+      for (const [symbol, symBuckets] of dayAcc.bySymbol) {
+        const ovnTotal = sumBucketRange(
+          symBuckets.thirtyMin,
+          0,
+          OVERNIGHT_THIRTY_MIN_COUNT,
+        );
+        const expiryKey = getContractExpiryKey(symbol, nyYear);
+        if (ovnTotal > bestOvnTotal) {
+          bestOvnTotal = ovnTotal;
+          bestSymbol = symbol;
+          bestBuckets = symBuckets;
+          bestExpiryKey = expiryKey;
+        }
+      }
+    }
+
+    if (!bestBuckets || bestOvnTotal <= 0) continue;
+    lastOvernightFrontExpiryKey = Math.max(
+      lastOvernightFrontExpiryKey,
+      bestExpiryKey,
+    );
+
+    if (dayOfWeek === 5 || dayOfWeek === 6) continue;
+
+    // Guard against partial-outage / circuit-breaker freeze nights strictly on 30-min overnight buckets (0..30)
+    const zeroBucketIndices: number[] = [];
+    for (let i = 0; i < OVERNIGHT_THIRTY_MIN_COUNT; i++) {
+      if (bestBuckets.thirtyMin[i] === 0) zeroBucketIndices.push(i);
+    }
+    if (zeroBucketIndices.length > 0) {
+      overnightZeroDays.push({
+        sessionDate,
+        regime: dayAcc.regime,
+        symbol: bestSymbol,
+        zeroBucketIndices,
+      });
+      continue;
+    }
+
+    const londonOffsetHours = getLondonOffsetHours(sessionDate, dayAcc.regime);
+
+    overnightFrontDays.push({
+      sessionDate,
+      dayOfWeek,
+      regime: dayAcc.regime,
+      season: dayAcc.season,
+      londonOffsetHours,
+      symbol: bestSymbol,
+      thirtyMinBuckets: [...bestBuckets.thirtyMin],
+      fiveMinBuckets: [...bestBuckets.fiveMin],
+    });
+    overnightAllOutrightDays.push({
+      sessionDate,
+      dayOfWeek,
+      regime: dayAcc.regime,
+      season: dayAcc.season,
+      londonOffsetHours,
+      symbol: "ALL_OUTRIGHTS",
+      thirtyMinBuckets: all30,
+      fiveMinBuckets: all5,
+    });
+  }
+
   return {
     frontMonthDays,
     allOutrightDays,
+    overnightFrontDays,
+    overnightAllOutrightDays,
     stats: {
       totalRows,
       windowOutrightRows,
@@ -241,6 +401,11 @@ async function parseCsv(filePath: string): Promise<ParsedAsiaDataset> {
       maxUtcMinute,
       truncatedEdgeDays,
       zeroBucketDays,
+      overnight: {
+        truncatedEdgeDays: overnightTruncatedDays,
+        zeroBucketDays: overnightZeroDays,
+        haltRowsSkipped,
+      },
     },
   };
 }

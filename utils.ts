@@ -1,5 +1,6 @@
 import type {
   FiveMinBuckets,
+  GlobexSessionMatch,
   NyBucketMatch,
   ThirtyMinBuckets,
   TimeRegime,
@@ -10,10 +11,19 @@ import type {
 // ============================================================================
 
 export const FIVE_MIN_BUCKET_COUNT = 30;
+export const GLOBEX_THIRTY_MIN_COUNT = 46; // 18:00 -> 17:00 next day ET (23h)
+export const OVERNIGHT_THIRTY_MIN_COUNT = 31; // 18:00 -> 09:30 next day ET (15.5h)
+export const OVERNIGHT_FIVE_MIN_COUNT = 186; // 31 x 6 five-minute intervals (18:00 -> 09:30 ET)
+export const NY_OPEN_BUCKET_INDEX = 31; // 9:30-10:00 AM ET reference bucket
 
 /** Creates a zero-initialized 30-element array for 5-minute buckets (7:00-9:30 PM ET). */
 export function createZeroFiveMinBuckets(): FiveMinBuckets {
   return new Array<number>(FIVE_MIN_BUCKET_COUNT).fill(0);
+}
+
+/** Creates a zero-initialized array of length `count`. */
+export function createZeroBuckets(count: number): number[] {
+  return new Array<number>(count).fill(0);
 }
 
 /** Returns the total volume across all five 30-minute buckets for one evening. */
@@ -21,23 +31,68 @@ export function sumBuckets(buckets: ThirtyMinBuckets): number {
   return buckets[0] + buckets[1] + buckets[2] + buckets[3] + buckets[4];
 }
 
+/** Returns the sum of a slice `[start, endExclusive)` of numeric buckets. */
+export function sumBucketRange(
+  buckets: number[],
+  start = 0,
+  endExclusive = buckets.length,
+): number {
+  let total = 0;
+  for (let i = start; i < endExclusive; i++) {
+    total += buckets[i];
+  }
+  return total;
+}
+
+/** Computes the exact sample median of a numeric array without mutating the input. */
+export function computeMedian(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0
+    ? (sorted[mid - 1] + sorted[mid]) / 2
+    : sorted[mid];
+}
+
 // ============================================================================
-// US DST & Calendar Date Helpers
+// US & UK DST & Calendar Date Helpers
 // ============================================================================
 
 const dstDaysCache = new Map<number, { springDay: number; fallDay: number }>();
+const ukDstDaysCache = new Map<number, { springDay: number; fallDay: number }>();
 const prevUtcDateCache = new Map<string, string>();
 const nextUtcDateCache = new Map<string, string>();
 
 /** Returns the day-of-month (1-31) for the nth Sunday in a given month. */
-export function getNthSundayOfMonth(year: number, month1Based: number, n: number): number {
-  const firstDayOfWeek = new Date(Date.UTC(year, month1Based - 1, 1)).getUTCDay(); // 0 = Sun
+export function getNthSundayOfMonth(
+  year: number,
+  month1Based: number,
+  n: number,
+): number {
+  const firstDayOfWeek = new Date(
+    Date.UTC(year, month1Based - 1, 1),
+  ).getUTCDay(); // 0 = Sun
   const firstSunday = 1 + ((7 - firstDayOfWeek) % 7);
   return firstSunday + (n - 1) * 7;
 }
 
-/** Returns cached March spring-forward and November fall-back days for a year. */
-export function getDstTransitionDays(year: number): { springDay: number; fallDay: number } {
+/** Returns the day-of-month (1-31) for the last Sunday in a given month. */
+export function getLastSundayOfMonth(
+  year: number,
+  month1Based: number,
+): number {
+  const lastDayOfMonth = new Date(Date.UTC(year, month1Based, 0)).getUTCDate();
+  const lastDow = new Date(
+    Date.UTC(year, month1Based - 1, lastDayOfMonth),
+  ).getUTCDay();
+  return lastDayOfMonth - lastDow;
+}
+
+/** Returns cached March spring-forward and November fall-back days for a year (US Eastern). */
+export function getDstTransitionDays(year: number): {
+  springDay: number;
+  fallDay: number;
+} {
   let cached = dstDaysCache.get(year);
   if (!cached) {
     cached = {
@@ -49,12 +104,28 @@ export function getDstTransitionDays(year: number): { springDay: number; fallDay
   return cached;
 }
 
+/** Returns cached March spring-forward and October fall-back days for a year (Europe/London). */
+export function getUkDstTransitionDays(year: number): {
+  springDay: number;
+  fallDay: number;
+} {
+  let cached = ukDstDaysCache.get(year);
+  if (!cached) {
+    cached = {
+      springDay: getLastSundayOfMonth(year, 3), // Last Sunday of March
+      fallDay: getLastSundayOfMonth(year, 10), // Last Sunday of October
+    };
+    ukDstDaysCache.set(year, cached);
+  }
+  return cached;
+}
+
 /** Reports whether a UTC date and hour fall inside US Eastern Daylight Time (EDT). */
 export function isUsEasternDstUtc(
   year: number,
   month: number,
   day: number,
-  utcHour: number
+  utcHour: number,
 ): boolean {
   if (month < 3 || month > 11) return false;
   if (month > 3 && month < 11) return true;
@@ -68,12 +139,51 @@ export function isUsEasternDstUtc(
   return day < fallDay || (day === fallDay && utcHour < 6);
 }
 
+/** Reports whether a UTC date and hour fall inside British Summer Time (BST, UTC+1). */
+export function isUkBstUtc(
+  year: number,
+  month: number,
+  day: number,
+  utcHour: number,
+): boolean {
+  if (month < 3 || month > 10) return false;
+  if (month > 3 && month < 10) return true;
+
+  const { springDay, fallDay } = getUkDstTransitionDays(year);
+  if (month === 3) {
+    // Spring forward: 01:00 GMT -> 02:00 BST at 01:00 UTC
+    return day > springDay || (day === springDay && utcHour >= 1);
+  }
+  // month === 10: Fall back: 02:00 BST -> 01:00 GMT at 01:00 UTC
+  return day < fallDay || (day === fallDay && utcHour < 1);
+}
+
+/**
+ * Returns the London-minus-New-York hour offset for a Globex overnight session's morning:
+ * 5 normally (8:00 AM London = 3:00 AM ET), or 4 during the ~3-4 US/UK DST gap weeks
+ * in mid-late March and late October (8:00 AM London = 4:00 AM ET).
+ */
+export function getLondonOffsetHours(
+  sessionDate: string,
+  regime: TimeRegime,
+): number {
+  const morningDate = getNextUtcDate(sessionDate);
+  const year = Number(morningDate.slice(0, 4));
+  const month = Number(morningDate.slice(5, 7));
+  const day = Number(morningDate.slice(8, 10));
+  const ukOffset = isUkBstUtc(year, month, day, 8) ? 1 : 0;
+  const usOffset = regime === "EDT" ? -4 : -5;
+  return ukOffset - usOffset;
+}
+
 /** Shifts a "YYYY-MM-DD" UTC date string by -1 or +1 day. */
 export function shiftUtcDate(utcDateStr: string, deltaDays: -1 | 1): string {
   const year = Number(utcDateStr.slice(0, 4));
   const month = Number(utcDateStr.slice(5, 7));
   const day = Number(utcDateStr.slice(8, 10));
-  return new Date(Date.UTC(year, month - 1, day + deltaDays)).toISOString().slice(0, 10);
+  return new Date(Date.UTC(year, month - 1, day + deltaDays))
+    .toISOString()
+    .slice(0, 10);
 }
 
 /** Returns the cached previous UTC calendar date for a "YYYY-MM-DD" string. */
@@ -116,7 +226,7 @@ export function isSeasonComplete(
   season: string,
   regime: TimeRegime,
   minUtcMinute: string,
-  maxUtcMinute: string
+  maxUtcMinute: string,
 ): boolean {
   if (regime === "EST") {
     const [startYearStr, endYearStr] = season.split("-");
@@ -162,7 +272,9 @@ export function getContractExpiryKey(symbol: string, nyYear: number): number {
       monthNum = 12;
       break;
     default:
-      throw new Error(`Unexpected CME quarterly month code in symbol: ${symbol}`);
+      throw new Error(
+        `Unexpected CME quarterly month code in symbol: ${symbol}`,
+      );
   }
   const decadeBase = Math.floor(nyYear / 10) * 10;
   let fullYear = decadeBase + yearDigit;
@@ -222,6 +334,61 @@ export function mapUtcToNyBucket(tsEvent: string): NyBucketMatch | null {
   return { nyDate, regime, season, bucketIndex, fiveMinIndex };
 }
 
+/**
+ * Maps any ISO-8601 UTC timestamp (or CSV line starting with ts_event) to its
+ * 23-hour CME Globex trading session starting at 6:00 PM ET (18:00 -> 17:00 next day).
+ * Marks timestamps inside 17:00-17:59 ET as `halt: true`.
+ */
+export function mapUtcToGlobexSession(tsEvent: string): GlobexSessionMatch {
+  const utcDateStr = tsEvent.slice(0, 10);
+  const utcYear = Number(tsEvent.slice(0, 4));
+  const utcMonth = Number(tsEvent.slice(5, 7));
+  const utcDay = Number(tsEvent.slice(8, 10));
+  const utcHour = Number(tsEvent.slice(11, 13));
+  const utcMinute = Number(tsEvent.slice(14, 16));
+
+  const isDst = isUsEasternDstUtc(utcYear, utcMonth, utcDay, utcHour);
+  const regime: TimeRegime = isDst ? "EDT" : "EST";
+  const offsetHours = isDst ? -4 : -5;
+
+  let nyHour = utcHour + offsetHours;
+  let nyDate = utcDateStr;
+  if (nyHour < 0) {
+    nyHour += 24;
+    nyDate = getPreviousUtcDate(utcDateStr);
+  }
+
+  if (nyHour === 17) {
+    return {
+      halt: true,
+      sessionDate: nyDate,
+      regime,
+      season: getSeasonLabel(nyDate, regime),
+      thirtyMinIndex: -1,
+      fiveMinIndex: -1,
+    };
+  }
+
+  let sessionDate: string;
+  let sessionMin: number;
+  if (nyHour >= 18) {
+    sessionDate = nyDate;
+    sessionMin = (nyHour - 18) * 60 + utcMinute; // 0..359
+  } else {
+    sessionDate = getPreviousUtcDate(nyDate);
+    sessionMin = (nyHour + 6) * 60 + utcMinute; // 360..1379
+  }
+
+  return {
+    halt: false,
+    sessionDate,
+    regime,
+    season: getSeasonLabel(sessionDate, regime),
+    thirtyMinIndex: Math.floor(sessionMin / 30), // 0..45
+    fiveMinIndex: Math.floor(sessionMin / 5), // 0..275
+  };
+}
+
 // ============================================================================
 // Formatting Helpers
 // ============================================================================
@@ -237,8 +404,21 @@ export function fmtPct(diffPct: number): string {
   return `${sign}${diffPct.toFixed(2)}%`;
 }
 
+/** Formats a minute-of-day (0..1439) as e.g. "6:00 PM" or "12:30 AM". */
+function formatClockTime(totalMinutes: number): string {
+  const wrapped = ((totalMinutes % 1440) + 1440) % 1440;
+  const h24 = Math.floor(wrapped / 60);
+  const m = wrapped % 60;
+  const suffix = h24 >= 12 ? "PM" : "AM";
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${h12}:${String(m).padStart(2, "0")} ${suffix}`;
+}
+
 /** Formats an interval bucket index as e.g. "7:00-7:10 PM" for any intervalMinutes dividing 150. */
-export function formatIntervalLabel(index: number, intervalMinutes: number): string {
+export function formatIntervalLabel(
+  index: number,
+  intervalMinutes: number,
+): string {
   const startMins = 7 * 60 + index * intervalMinutes;
   const endMins = startMins + intervalMinutes;
   const fmtHm = (m: number): string =>
@@ -249,4 +429,38 @@ export function formatIntervalLabel(index: number, intervalMinutes: number): str
 /** Formats a 5-minute bucket index (0..29) as e.g. "7:00-7:05 PM" or "7:55-8:00 PM". */
 export function formatFiveMinLabel(index: number): string {
   return formatIntervalLabel(index, 5);
+}
+
+/** Formats a Globex 30-minute bucket index (0..45, starting at 6:00 PM ET) as e.g. "6:00-6:30 PM" or "11:30 PM-12:00 AM". */
+export function formatGlobexThirtyMinLabel(index: number): string {
+  const startMins = (18 * 60 + index * 30) % 1440;
+  const endMins = (startMins + 30) % 1440;
+  const startAmPm = startMins >= 720 ? "PM" : "AM";
+  const endAmPm = endMins >= 720 ? "PM" : "AM";
+  const fmtNoSuffix = (m: number): string => {
+    const h24 = Math.floor(m / 60);
+    const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+    return `${h12}:${String(m % 60).padStart(2, "0")}`;
+  };
+  if (startAmPm === endAmPm) {
+    return `${fmtNoSuffix(startMins)}-${fmtNoSuffix(endMins)} ${endAmPm}`;
+  }
+  return `${formatClockTime(startMins)}-${formatClockTime(endMins)}`;
+}
+
+/** Formats a Globex overnight 5-minute bucket index (0..185, starting at 6:00 PM ET). */
+export function formatGlobexFiveMinLabel(index: number): string {
+  const startMins = (18 * 60 + index * 5) % 1440;
+  const endMins = (startMins + 5) % 1440;
+  const startAmPm = startMins >= 720 ? "PM" : "AM";
+  const endAmPm = endMins >= 720 ? "PM" : "AM";
+  const fmtNoSuffix = (m: number): string => {
+    const h24 = Math.floor(m / 60);
+    const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+    return `${h12}:${String(m % 60).padStart(2, "0")}`;
+  };
+  if (startAmPm === endAmPm) {
+    return `${fmtNoSuffix(startMins)}-${fmtNoSuffix(endMins)} ${endAmPm}`;
+  }
+  return `${formatClockTime(startMins)}-${formatClockTime(endMins)}`;
 }
